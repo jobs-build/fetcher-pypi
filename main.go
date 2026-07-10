@@ -10,7 +10,7 @@ package main
 
 import (
 	"archive/tar"
-	"bytes"
+	"bufio"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -61,7 +61,19 @@ func run(getenv func(string) string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "unsafe filename %q\n", p.Filename)
 		return exitHard
 	}
-	data, retryable, err := download(p.URL)
+	// Stream the download to a temp file (hashing inline) instead of buffering
+	// it in memory — wheels run to hundreds of MB, and the import may run
+	// under a cgroup memory cap. outDir is the one dir the fetcher contract
+	// guarantees writable; the temp file is renamed into place (wheel) or
+	// extracted (sdist) after the checksum verifies, and removed otherwise.
+	tmp, err := os.CreateTemp(outDir, ".fetch-*.tmp")
+	if err != nil {
+		fmt.Fprintf(stderr, "temp file: %v\n", err)
+		return exitHard
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	got, retryable, err := download(p.URL, tmp)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		if retryable {
@@ -69,52 +81,61 @@ func run(getenv func(string) string, stderr io.Writer) int {
 		}
 		return exitHard
 	}
-	if err := verifyAndWrite(data, p, outDir); err != nil {
+	if got != p.Sha256 {
+		fmt.Fprintf(stderr, "sha256 mismatch for %s: got %s want %s\n", p.Filename, got, p.Sha256)
+		return exitHard
+	}
+	if err := deliver(tmp, p, outDir); err != nil {
 		fmt.Fprintln(stderr, err)
-		return exitHard // bad pinned content / unsafe filename — not transient
+		return exitHard // bad pinned content / unsupported type — not transient
 	}
 	return exitOK
 }
 
-// download fetches the wheel. The bool reports whether a failure is retryable
-// (network error, 5xx, or 429).
-func download(url string) ([]byte, bool, error) {
+// download streams the artifact into w, returning the hex sha256 of the bytes.
+// The bool reports whether a failure is retryable (network error, 5xx, or 429).
+func download(url string, w io.Writer) (string, bool, error) {
 	client := &http.Client{Timeout: 120 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {
-		return nil, true, fmt.Errorf("GET %s: %w", url, err)
+		return "", true, fmt.Errorf("GET %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		return nil, retryable, fmt.Errorf("GET %s: status %d", url, resp.StatusCode)
+		return "", retryable, fmt.Errorf("GET %s: status %d", url, resp.StatusCode)
 	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, true, fmt.Errorf("read body: %w", err)
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(w, h), resp.Body); err != nil {
+		return "", true, fmt.Errorf("read body: %w", err)
 	}
-	return data, false, nil
+	return hex.EncodeToString(h.Sum(nil)), false, nil
 }
 
-// verifyAndWrite checks sha256(data) == p.Sha256, then dispatches on the
-// artifact type indicated by p.Filename:
-//   - .whl         → write the raw file into outDir (wheelhouse entry).
+// deliver dispatches the checksum-verified temp file on the artifact type
+// indicated by p.Filename:
+//   - .whl         → rename into outDir (wheelhouse entry).
 //   - .tar.gz/.tgz → extract the gzip-tar into outDir, stripping the single
 //     top-level <name>-<version>/ directory so the package root lands at outDir.
 //   - anything else → hard error (unsupported, out of scope for sdist builds).
-//
-// The sha256 is verified on the downloaded bytes before any extraction.
-func verifyAndWrite(data []byte, p params, outDir string) error {
-	sum := sha256.Sum256(data)
-	if got := hex.EncodeToString(sum[:]); got != p.Sha256 {
-		return fmt.Errorf("sha256 mismatch for %s: got %s want %s", p.Filename, got, p.Sha256)
-	}
+func deliver(tmp *os.File, p params, outDir string) error {
 	switch {
 	case strings.HasSuffix(p.Filename, ".whl"):
 		// filename is pre-validated by run() (no path separators)
-		return os.WriteFile(filepath.Join(outDir, p.Filename), data, 0o644)
+		dest := filepath.Join(outDir, p.Filename)
+		if err := tmp.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp.Name(), dest); err != nil {
+			return err
+		}
+		// CreateTemp makes the file 0600; the wheelhouse entry is world-readable.
+		return os.Chmod(dest, 0o644)
 	case strings.HasSuffix(p.Filename, ".tar.gz") || strings.HasSuffix(p.Filename, ".tgz"):
-		return extractSdist(data, outDir)
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		return extractSdist(bufio.NewReader(tmp), outDir)
 	default:
 		return fmt.Errorf("unsupported artifact type %q (only .whl and .tar.gz sdists are supported)", p.Filename)
 	}
@@ -123,8 +144,8 @@ func verifyAndWrite(data []byte, p params, outDir string) error {
 // extractSdist unpacks a gzip-tar sdist into outDir, stripping the single
 // top-level directory (e.g. "pkg-1.0/") from every entry so that
 // pkg-1.0/setup.py → outDir/setup.py.
-func extractSdist(data []byte, outDir string) error {
-	gz, err := gzip.NewReader(bytes.NewReader(data))
+func extractSdist(r io.Reader, outDir string) error {
+	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return fmt.Errorf("gunzip: %w", err)
 	}
